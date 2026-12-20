@@ -1,0 +1,39 @@
+name: falcon-bus bootc image
+
+on:
+  push:
+    branches: [main]
+    paths: ['bootc/falcon-bus/**', '.github/workflows/falcon-bus-image.yml']
+  pull_request:
+    paths: ['bootc/falcon-bus/**', '.github/workflows/falcon-bus-image.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/tradingasbuddies/falcon-bus-bootc
+
+jobs:
+  build:
+    # Native arm64 runner: the image runs on Graviton (t4g)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install podman if missing
+        run: command -v podman || (sudo apt-get update && sudo apt-get install -y podman)
+
+      - name: Build
+        run: sudo podman build --arch arm64 -t "$IMAGE:${{ github.sha }}" bootc/falcon-bus
+
+      - name: Push to GHCR (main only)
+        if: github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          sudo podman tag "$IMAGE:${{ github.sha }}" "$IMAGE:44"
+          sudo podman push "$IMAGE:${{ github.sha }}"
+          sudo podman push "$IMAGE:44"

@@ -1,0 +1,258 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Falcon message bus. TradingView webhooks land in SQS through API Gateway (no Lambda),
+  and one Graviton instance running the falcon-bus Fedora bootc image pulls them,
+  checks the token and publishes to NATS JetStream. The instance takes no inbound
+  connections; operators and Falcon services reach NATS over Tailscale only.
+  Secrets live in SSM Parameter Store under /falcon/bus/ and are never in this template.
+
+Parameters:
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: AMI built from ghcr.io/tradingasbuddies/falcon-bus-bootc with bootc-image-builder (arm64)
+  InstanceType:
+    Type: String
+    Default: t4g.micro
+    AllowedValues: [t4g.micro, t4g.small]
+    Description: t4g.micro (1 GiB) fits NATS + puller; use t4g.small if the relay and dashboard move here too
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet with an internet gateway route (outbound only, no NAT gateway)
+  AllowTailscaleDirect:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Open UDP 41641 so tailnet peers can connect directly instead of through DERP relays
+  TradingViewCidrs:
+    Type: CommaDelimitedList
+    Default: 52.89.214.238/32,34.212.75.30/32,54.218.53.128/32,52.32.178.7/32
+    Description: TradingView webhook source addresses (tradingview.com support article 43000529348)
+  WebhookRateLimit:
+    Type: Number
+    Default: 5
+    Description: Requests per second the webhook stage accepts
+  WebhookBurstLimit:
+    Type: Number
+    Default: 10
+
+Conditions:
+  TailscaleDirect: !Equals [!Ref AllowTailscaleDirect, 'true']
+
+Resources:
+  # ---------- Queue ----------
+  TvDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: falcon-tv-dlq.fifo
+      FifoQueue: true
+      MessageRetentionPeriod: 345600          # 4 days
+      SqsManagedSseEnabled: true
+
+  TvQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: falcon-tv.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: true         # same alert twice within 5 minutes is stored once
+      MessageRetentionPeriod: 3600            # signals go stale fast; the puller also drops > 60 s
+      VisibilityTimeout: 30
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TvDlq.Arn
+        maxReceiveCount: 5
+
+  QueueUrlParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /falcon/bus/queue-url
+      Type: String
+      Value: !Ref TvQueue
+      Description: Read by the falcon-bus instance at boot
+
+  # ---------- Webhook (REST API, direct SQS integration) ----------
+  ApiToSqsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: send-to-falcon-tv
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt TvQueue.Arn
+
+  TvApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: falcon-tv-webhook
+      EndpointConfiguration: { Types: [REGIONAL] }
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: execute-api:Invoke
+            Resource: execute-api:/*/POST/tv
+          - Effect: Deny
+            Principal: '*'
+            Action: execute-api:Invoke
+            Resource: execute-api:/*/POST/tv
+            Condition:
+              NotIpAddress:
+                aws:SourceIp: !Ref TradingViewCidrs
+
+  TvResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref TvApi
+      ParentId: !GetAtt TvApi.RootResourceId
+      PathPart: tv
+
+  TvPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref TvApi
+      ResourceId: !Ref TvResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${TvQueue.QueueName}
+        Credentials: !GetAtt ApiToSqsRole.Arn
+        PassthroughBehavior: NEVER
+        RequestParameters:
+          integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+        RequestTemplates:
+          application/json: Action=SendMessage&MessageGroupId=tradingview&MessageBody=$util.urlEncode($input.body)
+          text/plain: Action=SendMessage&MessageGroupId=tradingview&MessageBody=$util.urlEncode($input.body)
+        IntegrationResponses:
+          - StatusCode: '202'
+            ResponseTemplates: { application/json: '{"ok":true}' }
+          - StatusCode: '500'
+            SelectionPattern: '[45]\d{2}'
+            ResponseTemplates: { application/json: '{"ok":false}' }
+      MethodResponses:
+        - StatusCode: '202'
+        - StatusCode: '500'
+
+  TvDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: TvPost
+    Properties:
+      RestApiId: !Ref TvApi
+
+  TvStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref TvApi
+      DeploymentId: !Ref TvDeployment
+      StageName: prod
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingRateLimit: !Ref WebhookRateLimit
+          ThrottlingBurstLimit: !Ref WebhookBurstLimit
+
+  # ---------- Instance ----------
+  BusRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: falcon-bus
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PullTradingViewQueue
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:ChangeMessageVisibility
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt TvQueue.Arn
+              - Sid: ReadBusSecrets
+                Effect: Allow
+                Action:
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/falcon/bus
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/falcon/bus/*
+
+  BusInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref BusRole]
+
+  BusSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: falcon-bus - no inbound except optional Tailscale direct UDP
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: !If
+        - TailscaleDirect
+        - - IpProtocol: udp
+            FromPort: 41641
+            ToPort: 41641
+            CidrIp: 0.0.0.0/0
+            Description: Tailscale direct connections (WireGuard)
+        - !Ref AWS::NoValue
+
+  BusLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required                # IMDSv2 only
+          HttpPutResponseHopLimit: 1          # services run on the host network
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda             # must match the AMI root device (aws ec2 describe-images)
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 20
+              Encrypted: true
+              DeleteOnTermination: true
+
+  BusInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref BusSecurityGroup]
+      IamInstanceProfile: !Ref BusInstanceProfile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref BusLaunchTemplate
+        Version: !GetAtt BusLaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: falcon-bus
+
+Outputs:
+  WebhookUrl:
+    Description: Paste into the TradingView alert's Webhook URL
+    Value: !Sub https://${TvApi}.execute-api.${AWS::Region}.amazonaws.com/prod/tv
+  QueueUrl:
+    Value: !Ref TvQueue
+  DeadLetterQueueUrl:
+    Value: !Ref TvDlq
+  InstanceId:
+    Value: !Ref BusInstance

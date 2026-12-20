@@ -1,0 +1,8 @@
+# NATS client and monitor ports answer only on loopback and the tailnet.
+# The security group already allows no inbound; this is the second wall.
+table inet falcon_bus {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    tcp dport { 4222, 8222 } iifname != { "lo", "tailscale0" } drop
+  }
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Falcon bus: join the tailnet as tag:falcon-bus
+Requires=tailscaled.service falcon-bus-secrets.service
+After=tailscaled.service falcon-bus-secrets.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The auth key is only used for the first login; tailscaled keeps its state in /var/lib/tailscale
+ExecStart=/usr/bin/tailscale up --auth-key=file:/run/falcon-bus/tailscale-authkey --hostname=falcon-bus --advertise-tags=tag:falcon-bus --ssh
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=Falcon bus: create JetStream streams, consumer and KV bucket if missing
+Requires=falcon-nats.service
+After=falcon-nats.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The script goes in on stdin, so nothing under read-only /usr needs a relabel
+StandardInput=file:/usr/libexec/falcon-bus/streams.sh
+ExecStart=/usr/bin/podman run --rm -i --network host --env-file /run/falcon-bus/nats.env \
+  docker.io/natsio/nats-box:latest sh -s
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
