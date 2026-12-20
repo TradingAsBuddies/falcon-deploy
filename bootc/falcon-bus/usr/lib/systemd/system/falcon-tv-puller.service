@@ -1,0 +1,20 @@
+[Unit]
+Description=Falcon TradingView puller (SQS to NATS)
+Requires=falcon-bus-secrets.service
+Wants=falcon-nats.service falcon-bus-streams.service
+After=falcon-bus-secrets.service falcon-nats.service falcon-bus-streams.service
+
+[Service]
+EnvironmentFile=/run/falcon-bus/puller.env
+ExecStart=/usr/lib/falcon-bus/venv/bin/python3 /usr/lib/falcon-bus/tv_puller.py
+DynamicUser=yes
+Restart=always
+RestartSec=5
+MemoryMax=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

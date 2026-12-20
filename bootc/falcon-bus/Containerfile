@@ -1,0 +1,24 @@
+# Falcon bus host: Fedora bootc for Graviton (arm64)
+# NATS + JetStream (quadlet), the TradingView SQS puller and Tailscale.
+# Secrets come from SSM Parameter Store at boot; none are baked in.
+FROM quay.io/fedora/fedora-bootc:44
+
+RUN curl -fsSLo /etc/yum.repos.d/tailscale.repo https://pkgs.tailscale.com/stable/fedora/tailscale.repo \
+ && dnf -y install tailscale cloud-init python3-boto3 nftables zram-generator-defaults \
+ && dnf clean all
+
+# Puller: Fedora's boto3, nats-py from PyPI (not packaged in Fedora)
+RUN python3 -m venv --system-site-packages /usr/lib/falcon-bus/venv \
+ && /usr/lib/falcon-bus/venv/bin/pip install --no-cache-dir 'nats-py>=2.9,<3'
+
+COPY usr/ /usr/
+COPY etc/ /etc/
+
+RUN ln -s ../cloud-init.target /usr/lib/systemd/system/default.target.wants/cloud-init.target \
+ && chmod 0755 /usr/libexec/falcon-bus/* \
+ && systemctl enable tailscaled.service nftables.service \
+      falcon-bus-secrets.service falcon-tailscale-up.service \
+      falcon-bus-streams.service falcon-tv-puller.service \
+ # A trading host must not reboot itself mid-session; upgrade by hand after the close
+ && systemctl mask bootc-fetch-apply-updates.timer \
+ && bootc container lint

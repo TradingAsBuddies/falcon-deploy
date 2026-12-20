@@ -1,0 +1,25 @@
+[Unit]
+Description=Falcon message bus (NATS + JetStream)
+Requires=falcon-bus-secrets.service
+After=falcon-bus-secrets.service network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=falcon-nats
+Image=docker.io/library/nats:2.11
+Exec=-c /etc/nats/nats.conf
+# Host network: listens on every interface; nftables drops 4222/8222 except on lo and tailscale0
+Network=host
+# :z relabels for container read access; the file is image content in /etc
+Volume=/etc/falcon-bus/nats.conf:/etc/nats/nats.conf:ro,z
+Volume=falcon-nats-data.volume:/data:Z
+EnvironmentFile=/run/falcon-bus/nats.env
+Environment=GOMEMLIMIT=160MiB
+PodmanArgs=--memory=192m
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

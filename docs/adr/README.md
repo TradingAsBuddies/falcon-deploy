@@ -15,6 +15,7 @@ An Architectural Decision Record (ADR) is a document that captures an important 
 | [0003](0003-multi-profile-screener-system.md) | Multi-Profile Screener System | Accepted | 2026-01-14 |
 | [0004](0004-data-infrastructure-for-backtesting.md) | Data Infrastructure for Backtesting | Proposed | 2026-01-15 |
 | [0005](0005-massive-api-key-rename.md) | Rename POLYGON_API_KEY to MASSIVE_API_KEY | Accepted | 2026-09-01 |
+| [0006](0006-falcon-bus-on-aws-bootc.md) | Falcon message bus on AWS, on a Fedora bootc Graviton host | Proposed | 2026-12-20 |
 
 ## ADR Template
 
